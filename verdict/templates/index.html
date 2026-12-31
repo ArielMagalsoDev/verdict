@@ -59,7 +59,7 @@
 <section class="border-y" style="background:#fff; padding-top:1.5rem; padding-bottom:1.5rem;" aria-label="Built with">
   <p class="label text-center mb-4">//BUILT WITH</p>
   <div class="stack-log">
-    {% for tech in ["Python", "FastAPI", "SQLAlchemy", "Claude API", "PostgreSQL", "Docker", "Pydantic", "Jinja2"] %}
+    {% for tech in ["Python", "FastAPI", "SQLAlchemy", "OpenAI API", "PostgreSQL", "Docker", "Pydantic", "Jinja2"] %}
     <span class="stack-log-item">{{ tech }}</span>
     {% endfor %}
   </div>
@@ -160,7 +160,7 @@
       {"value": "60", "label": "Labeled eval cases", "detail": "Development and held-out sets"},
       {"value": "0", "label": "Scores on thin evidence", "detail": "The gate refuses to guess"},
       {"value": "4", "label": "Responsible outcomes", "detail": "Never a fifth guess"},
-      {"value": "$0.01", "label": "Cost per processed lead", "detail": "Haiku + cached scenarios"},
+      {"value": "$0.01", "label": "Cost per processed lead", "detail": "Small model + cached scenarios"},
     ] %}
     <div class="reveal" style="--reveal-delay: {{ loop.index0 * 80 }}ms;">
       <div class="card card-lift p-6 h-full">

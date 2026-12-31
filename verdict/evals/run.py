@@ -162,8 +162,8 @@ def run_evals() -> dict:
         latency_ms = [r["latency_ms"] for r in results]
         p50_latency_ms = percentile(latency_ms, 0.50)
         p95_latency_ms = percentile(latency_ms, 0.95)
-        has_key = bool(settings().anthropic_api_key)
-        model = settings().anthropic_model if has_key else "deterministic-fallback"
+        has_key = bool(settings().openai_api_key)
+        model = settings().openai_model if has_key else "deterministic-fallback"
         total_cost_usd = round(total * settings().estimated_cost_per_lead_usd, 4) if has_key else 0.0
 
         run = EvalRun(

@@ -14,6 +14,7 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .agentops_runtime import annotate, observe
 from .audit import record_audit_event, with_audit
 from .config import settings
 from .domain.changeset import build_crm_change_set
@@ -67,7 +68,10 @@ def _clear_partial_state(db: Session, lead_id) -> None:
     db.commit()
 
 
+@observe("verdict", "lead")
 def process_lead(db: Session, lead: Lead) -> None:
+    # Only the seeded guided scenarios are known demos. Other submissions stay "unknown".
+    annotate(traffic="demo" if lead.scenario_key else None)
     lead_id = lead.id
     lead_dict = lead_to_dict(lead)
 
@@ -170,6 +174,7 @@ def process_lead(db: Session, lead: Lead) -> None:
         lambda: evaluate_qualification(str(lead_id), lead_dict, facts, classification, settings().evidence_floor),
         lambda d: f"band={d['band']}, score={d['score'] if d['score'] is not None else 'null'}",
     )
+    annotate(decision=decision["band"])
     db.add(
         QualificationDecision(
             lead_id=lead_id,

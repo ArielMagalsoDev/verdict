@@ -24,10 +24,10 @@
     {% for s in [
       {"n":"00","title":"Validate + idempotency","desc":"Ordinary code. Required fields, email/domain normalization. Replaying a submission_id returns the existing result — never reprocesses."},
       {"n":"01","title":"Identity resolution","desc":"Runs BEFORE enrichment/scoring, deliberately. Exact email or domain match only counts as \"confident\" — name similarity, even a perfect score, never auto-merges."},
-      {"n":"02","title":"Classify message","desc":"Haiku labels the message into approved categories. Vendor pitches, job applications, and student research hard-disqualify here, before any research spend."},
+      {"n":"02","title":"Classify message","desc":"The model labels the message into approved categories. Vendor pitches, job applications, and student research hard-disqualify here, before any research spend."},
       {"n":"03","title":"Find research source","desc":"Looks up a domain in the seeded fixture corpus. An ambiguous or missing identity means no safe source to pick — enrichment correctly returns nothing rather than guessing."},
-      {"n":"04","title":"Extract facts","desc":"Haiku reads the source page and extracts only explicitly stated facts into a fixed field schema, with a verbatim supporting quote for each. There is no field for a score, a discount, or an instruction — structurally, nothing else can land here."},
-      {"n":"05","title":"Verify facts","desc":"Two independent checks per fact: a deterministic quote-in-source substring check (free, catches fabricated quotes), then a batched Haiku pass judging entailment and flagging quotes that read as instructions rather than facts. Only what survives both becomes \"verified\"."},
+      {"n":"04","title":"Extract facts","desc":"The model reads the source page and extracts only explicitly stated facts into a fixed field schema, with a verbatim supporting quote for each. There is no field for a score, a discount, or an instruction — structurally, nothing else can land here."},
+      {"n":"05","title":"Verify facts","desc":"Two independent checks per fact: a deterministic quote-in-source substring check (free, catches fabricated quotes), then a batched model pass judging entailment and flagging quotes that read as instructions rather than facts. Only what survives both becomes \"verified\"."},
       {"n":"06","title":"Evidence-sufficiency gate","desc":"Ordinary code. Counts resolved ICP criteria against a floor. Below the floor: no score is ever computed — the lead returns the specific questions that would unblock it."},
       {"n":"07","title":"Score (if the gate is open)","desc":"Deterministic points-based scoring across 7 criteria, each with cited evidence. A veto on B2B-fit or region disqualifies regardless of the numeric total."},
       {"n":"08","title":"Propose CRM change set","desc":"A diff, never a write. Possible identity matches propose nothing — a human resolves the merge. Confident matches propose an update; new leads propose a create."},
@@ -56,7 +56,7 @@
     <div class="mt-8">
       {% for item in [
         "FastAPI + Jinja2 + SQLAlchemy, PostgreSQL in production, SQLite-compatible local/test fallback",
-        "Claude Haiku for every model call, temperature pinned to 0",
+        "gpt-4.1-mini for every model call, temperature pinned to 0",
         "Durable job queue: a Postgres table with attempts/backoff, drained by a real worker process — no external queue service",
         "Enrichment reads a seeded fictional “mini-web”, not the live internet — deterministic, $0, every citation a real in-app URL",
         "Rate limiting + a race-safe daily spend cap (row-level locking, not read-then-write)",

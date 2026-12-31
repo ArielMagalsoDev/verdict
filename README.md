@@ -5,10 +5,10 @@
 An AI lead-qualification system — live at **[verdict.arielmagalso.com](https://verdict.arielmagalso.com)**.
 
 One Python application: FastAPI serves the UI and the API, PostgreSQL is the durable workflow store
-and the first CRM adapter, and Claude performs the constrained language tasks (classification,
+and the first CRM adapter, and an OpenAI model performs the constrained language tasks (classification,
 extraction, drafting).
 
-**Stack:** Python · FastAPI · Jinja2 · SQLAlchemy · PostgreSQL · Docker Compose · Claude API
+**Stack:** Python · FastAPI · Jinja2 · SQLAlchemy · PostgreSQL · Docker Compose · OpenAI API
 
 ## Five-minute engineering walkthrough
 
@@ -34,7 +34,7 @@ never loud; it is a plausible paragraph nobody can trace back to evidence.
 
 ## The solution
 
-Claude is used only where language is the hard part. Deterministic Python rules own the arithmetic,
+The model is used only where language is the hard part. Deterministic Python rules own the arithmetic,
 and a human owns every CRM write.
 
 - **Evidence gate before score.** Below the evidence floor (4 of 7 core ICP criteria) no number is
@@ -62,9 +62,9 @@ docker compose up --build
 ```
 
 Open `http://localhost:8000`. The web app and the worker run as separate containers from the same
-package. Leave `ANTHROPIC_API_KEY` empty and the whole demo — including all four guided
+package. Leave `OPENAI_API_KEY` empty and the whole demo — including all four guided
 scenarios and the 60-case eval suite — runs on deterministic fallbacks that reproduce the same
-labeled outcomes as the real model calls, at $0. Set a real key to exercise Claude for
+labeled outcomes as the real model calls, at $0. Set a real key to exercise the model for
 classification, extraction, verification, and drafting.
 
 ## Guided demo
@@ -85,7 +85,7 @@ engineered to land on a different one of the four responsible outcomes:
   return a durable job pointer (`202`), not the finished result.
 - The worker claims queued jobs with `FOR UPDATE SKIP LOCKED`; failed jobs retry up to 3 times
   before `failed_permanent`, refunding reserved spend.
-- Every model call has a deterministic fallback, used whenever `ANTHROPIC_API_KEY` is unset.
+- Every model call has a deterministic fallback, used whenever `OPENAI_API_KEY` is unset.
 - A per-IP hourly rate limit and a race-safe daily spend cap guard
   `POST /api/v1/leads`; both thresholds are environment-configurable and enforced server-side.
 - CRM changes are proposed as diffs and remain `pending` until
@@ -108,7 +108,7 @@ scorecard to the database for `/evals` to render — including the dev-vs-held-o
 false-score/false-refusal counts. Works identically with or without an API key; the page labels
 which mode produced the last run.
 
-A recorded production run with real Claude calls and real Postgres writes scored **57/60 (95%)** —
+A recorded production run with real Claude calls (the model used at the time) and real Postgres writes scored **57/60 (95%)** —
 100% on the dev set, 92% held out — at roughly $0.01 per lead. Local runs without an API key use
 the deterministic fallback and may show a different score; `/evals` labels the mode and publishes
 the current database-backed run.
@@ -163,7 +163,7 @@ verdict/
   pipeline.py          Stage-for-stage pipeline orchestration
   worker.py            Durable job-queue worker
   models.py            SQLAlchemy schema
-  domain/              Pure logic + Claude call sites, one module per pipeline stage
+  domain/              Pure logic + model call sites, one module per pipeline stage
   fixtures/            Demo scenarios, the seeded 15-page research corpus, project data
   evals/               The 60-case labeled set + grading harness
   templates/, static/  Jinja2 templates + vanilla CSS/JS design system

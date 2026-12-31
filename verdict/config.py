@@ -19,8 +19,8 @@ def _default_database_url() -> str:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     database_url: str = Field(default_factory=_default_database_url)
-    anthropic_api_key: str = ""
-    anthropic_model: str = "claude-haiku-4-5-20251001"
+    openai_api_key: str = ""
+    openai_model: str = "gpt-4.1-mini"
     admin_token: str = "change-me"
     evidence_floor: int = 4
     rate_limit_per_hour: int = 20
