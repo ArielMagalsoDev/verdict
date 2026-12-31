@@ -4,6 +4,7 @@ Nothing here may change the application's result, raise into it, or export conte
 Only labels, durations, counts and token usage leave the process.
 """
 
+import json
 import logging
 import os
 import queue
@@ -15,6 +16,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import wraps
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -22,6 +24,8 @@ import httpx
 DEFAULT_ENDPOINT = "https://agentops-woad.vercel.app/v1/events"
 TRAFFIC = ("customer", "demo", "check", "unknown")
 MAX_STEPS = 96
+MAX_SPOOLED = 500
+SWEEP_SECONDS = 60
 
 # USD per million tokens (input, cached input, output). Costs derived from these are
 # estimates: they exclude billing adjustments. A model missing here has no known cost.
@@ -66,6 +70,55 @@ def _enabled():
     )
 
 
+def _spool():
+    """Folder that keeps undelivered events across restarts. Optional."""
+    folder = os.getenv("AGENTOPS_SPOOL")
+    return Path(folder) if folder else None
+
+
+def _keep(event):
+    folder = _spool()
+    if not folder:
+        return
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if sum(1 for _ in folder.glob("*.json")) >= MAX_SPOOLED:
+            _log.warning("AgentOps spool full, event kept in memory only")
+            return
+        # Write then rename, so a crash cannot leave half an event behind.
+        part = folder / (event["event_id"] + ".part")
+        part.write_text(json.dumps(event), encoding="utf-8")
+        part.replace(folder / (event["event_id"] + ".json"))
+    except OSError:
+        _log.warning("AgentOps could not write its spool")
+
+
+def _forget(event):
+    folder = _spool()
+    if folder:
+        try:
+            (folder / (event["event_id"] + ".json")).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _sweep(client):
+    """Retry what an earlier crash or outage left. The collector ignores duplicates."""
+    folder = _spool()
+    if not folder:
+        return
+    for path in sorted(folder.glob("*.json")):
+        try:
+            event = json.loads(path.read_text(encoding="utf-8"))
+            outcome = _deliver(client, event)
+        except (OSError, ValueError):
+            continue
+        if outcome == "failed":
+            return  # Still offline. Try again on the next sweep.
+        _count(outcome)
+        _forget(event)
+
+
 def _deliver(client, event):
     for attempt in range(3):
         try:
@@ -89,11 +142,18 @@ def _deliver(client, event):
 
 def _send():
     with httpx.Client(timeout=4, follow_redirects=False) as client:
+        _sweep(client)
         while True:
-            event = _pending.get()
+            try:
+                event = _pending.get(timeout=SWEEP_SECONDS)
+            except queue.Empty:
+                _sweep(client)
+                continue
             try:
                 outcome = _deliver(client, event)
                 _count(outcome)
+                if outcome != "failed":
+                    _forget(event)
                 if outcome != "delivered":
                     # The event ID is random. Never log the event itself.
                     _log.warning("AgentOps event %s %s", event["event_id"], outcome)
@@ -103,6 +163,7 @@ def _send():
 
 def _enqueue(event):
     global _thread
+    _keep(event)
     with _guard:
         if not _thread or not _thread.is_alive():
             _thread = threading.Thread(target=_send, daemon=True)
