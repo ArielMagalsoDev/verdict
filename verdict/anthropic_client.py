@@ -3,6 +3,7 @@ import json
 
 import httpx
 
+from .agentops_runtime import record_usage
 from .config import settings
 
 
@@ -20,7 +21,9 @@ def tool_call(system: str, user: str, tool: dict, max_tokens: int = 1024) -> dic
     headers = {"Authorization": f"Bearer {config.openai_api_key}"}
     response = httpx.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload, timeout=60.0)
     response.raise_for_status()
-    calls = response.json()["choices"][0]["message"].get("tool_calls") or []
+    body = response.json()
+    record_usage(config.openai_model, body.get("usage") or {})
+    calls = body["choices"][0]["message"].get("tool_calls") or []
     if not calls or calls[0].get("function", {}).get("name") != tool["name"]:
         return None
     result = json.loads(calls[0]["function"]["arguments"])

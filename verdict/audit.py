@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from sqlalchemy.orm import Session
 
+from .agentops_runtime import step
 from .models import AuditEvent
 
 
@@ -46,7 +47,8 @@ def with_audit[T](
     record_audit_event(db, lead_id, event_type, "started", f"{event_type} started")
 
     try:
-        result = fn()
+        with step(event_type):
+            result = fn()
     except Exception as exc:
         duration_ms = int((time.monotonic() - started) * 1000)
         record_audit_event(db, lead_id, event_type, "failed", str(exc), duration_ms=duration_ms)

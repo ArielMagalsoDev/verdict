@@ -1,100 +1,291 @@
-"""Best-effort export of allowlisted task metadata from a Python worker."""
+"""Best-effort export of allowlisted task metadata from a Python worker.
 
+Nothing here may change the application's result, raise into it, or export content.
+Only labels, durations, counts and token usage leave the process.
+"""
+
+import logging
 import os
 import queue
+import re
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import UTC, datetime
 from functools import wraps
+from urllib.parse import urlsplit
 
 import httpx
 
+DEFAULT_ENDPOINT = "https://agentops-woad.vercel.app/v1/events"
+TRAFFIC = ("customer", "demo", "check", "unknown")
+MAX_STEPS = 96
+
+# USD per million tokens (input, cached input, output). Costs derived from these are
+# estimates: they exclude billing adjustments. A model missing here has no known cost.
+PRICE_VERSION = "openai-2026-12"
+PRICES = {"gpt-4.1-mini": (0.40, 0.10, 1.60)}
+
+_log = logging.getLogger("agentops")
 _pending = queue.Queue(maxsize=128)
 _guard = threading.Lock()
 _thread = None
+_task = ContextVar("agentops_task", default=None)
+
+# Delivery counters for this process. Failures are otherwise invisible by design.
+stats = {"queued": 0, "delivered": 0, "dropped": 0, "failed": 0, "rejected": 0}
+
+
+def _count(name):
+    with _guard:
+        stats[name] += 1
+
+
+def _label(value):
+    text = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(value or ""))[:48]
+    return text or "unknown"
+
+
+def _endpoint():
+    url = os.getenv("AGENTOPS_ENDPOINT") or DEFAULT_ENDPOINT
+    parts = urlsplit(url)
+    local = parts.hostname in ("localhost", "127.0.0.1", "::1")
+    # The writer key travels with the event, so plain HTTP is for this machine only.
+    if parts.scheme == "https" or (parts.scheme == "http" and local):
+        return url
+    return None
+
+
+def _enabled():
+    return bool(
+        os.getenv("AGENTOPS_WRITE_KEY")
+        and os.getenv("AGENTOPS_ENABLED") == "true"
+        and _endpoint()
+    )
+
+
+def _deliver(client, event):
+    for attempt in range(3):
+        try:
+            response = client.post(
+                _endpoint(),
+                headers={"Authorization": "Bearer " + os.environ["AGENTOPS_WRITE_KEY"]},
+                json=[event],
+            )
+            if response.status_code == 200:
+                result = response.json()["results"][0]
+                return (
+                    "delivered" if result in ("accepted", "duplicate") else "rejected"
+                )
+            if response.status_code < 500 and response.status_code != 429:
+                return "rejected"
+        except Exception:
+            pass
+        time.sleep(0.3 * (2**attempt))
+    return "failed"
 
 
 def _send():
     with httpx.Client(timeout=4, follow_redirects=False) as client:
         while True:
             event = _pending.get()
-            for attempt in range(3):
-                try:
-                    response = client.post(
-                        "https://agentops-woad.vercel.app/v1/events",
-                        headers={
-                            "Authorization": "Bearer "
-                            + os.environ["AGENTOPS_WRITE_KEY"]
-                        },
-                        json=[event],
-                    )
-                    if response.status_code < 500 and response.status_code != 429:
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.3 * (2**attempt))
-            _pending.task_done()
+            try:
+                outcome = _deliver(client, event)
+                _count(outcome)
+                if outcome != "delivered":
+                    # The event ID is random. Never log the event itself.
+                    _log.warning("AgentOps event %s %s", event["event_id"], outcome)
+            finally:
+                _pending.task_done()
 
 
-def observe(project, task):
+def _enqueue(event):
+    global _thread
+    with _guard:
+        if not _thread or not _thread.is_alive():
+            _thread = threading.Thread(target=_send, daemon=True)
+            _thread.start()
+    try:
+        _pending.put_nowait(event)
+    except queue.Full:
+        _count("dropped")
+        _log.warning("AgentOps queue full, event dropped")
+    else:
+        _count("queued")
+
+
+@contextmanager
+def step(name):
+    """Time one stage of the current task. Does nothing outside a task."""
+    task = _task.get()
+    if task is None or len(task["spans"]) >= MAX_STEPS:
+        yield
+        return
+    began = time.monotonic()
+    span = dict(
+        name=_label(name),
+        span_id=uuid.uuid4().hex[:16],
+        offset_ms=round((began - task["start"]) * 1000),
+        duration_ms=0,
+        status="ok",
+    )
+    if task["parent"]:
+        span["parent_span_id"] = task["parent"]
+    task["spans"].append(span)
+    outer, task["parent"] = task["parent"], span["span_id"]
+    try:
+        yield
+    except BaseException:
+        span["status"] = "error"
+        raise
+    finally:
+        span["duration_ms"] = round((time.monotonic() - began) * 1000)
+        task["parent"] = outer
+
+
+def record_usage(model, usage):
+    """Add one provider call, given an OpenAI chat-completions `usage` object."""
+    task = _task.get()
+    if task is None:
+        return
+    try:
+        total = task["usage"]
+        total["models"].add(_label(model))
+        total["calls"] += 1
+        spent, out = int(usage["prompt_tokens"]), int(usage["completion_tokens"])
+        cached = int(
+            (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+        )
+        total["input"] += spent
+        total["cached"] += cached
+        total["output"] += out
+        total["measured"] += 1
+        if model in PRICES:
+            fresh_price, cached_price, output_price = PRICES[model]
+            total["cost"] += (
+                (spent - cached) * fresh_price
+                + cached * cached_price
+                + out * output_price
+            ) / 1_000_000
+            total["priced"] += 1
+    except Exception:
+        # The call still counts, so an unreadable usage object makes the total unknown.
+        pass
+
+
+def annotate(decision=None, traffic=None):
+    """Set the business decision or traffic type of the current task."""
+    task = _task.get()
+    if task is None:
+        return
+    if decision:
+        task["decision"] = _label(decision)
+    if traffic in TRAFFIC:
+        task["traffic"] = traffic
+
+
+def _usage(total):
+    """Report totals only when every call was measured. A partial sum would mislead."""
+    calls = total["calls"]
+    if not calls or total["measured"] != calls:
+        return {"source": "unknown"}
+    usage = dict(
+        input_tokens=total["input"],
+        cached_tokens=total["cached"],
+        output_tokens=total["output"],
+        source="reported",
+    )
+    if total["priced"] == calls:
+        usage.update(
+            cost_usd=round(total["cost"], 8),
+            source="estimated",
+            price_version=PRICE_VERSION,
+        )
+    return usage
+
+
+def _event(project, name, task, duration, failed, decision):
+    attributes = {"channel": "worker"}
+    models = task["usage"]["models"]
+    if models:
+        attributes["model"] = models.copy().pop() if len(models) == 1 else "multiple"
+    # An operator probe overrides whatever the application says about its input.
+    forced = os.getenv("AGENTOPS_TRAFFIC")
+    return dict(
+        event_id=str(uuid.uuid4()),
+        trace_id=uuid.uuid4().hex,
+        operation=project + "." + name,
+        occurred_at=datetime.now(UTC).isoformat(),
+        release=_label(os.getenv("AGENTOPS_RELEASE")),
+        execution="error" if failed else "ok",
+        decision=decision,
+        traffic=forced if forced in TRAFFIC else task["traffic"],
+        duration_ms=duration,
+        attributes=attributes,
+        usage=_usage(task["usage"]),
+        spans=task["spans"],
+    )
+
+
+def observe(project, name, summarize=None):
+    """Report one event per call. `summarize(value)` may return `skip`, `failed`
+    and `decision`. A decision set with `annotate` is used when it returns none."""
+
     def decorate(fn):
         @wraps(fn)
         def wrapped(*args, **kwargs):
-            global _thread
-            if (
-                not os.getenv("AGENTOPS_WRITE_KEY")
-                or os.getenv("AGENTOPS_ENABLED") != "true"
-            ):
+            if not _enabled():
                 return fn(*args, **kwargs)
-            start = time.monotonic()
-            failed = True
-            skip = False
-            decision = "exception"
+            task = dict(
+                start=time.monotonic(),
+                spans=[],
+                parent=None,
+                decision=None,
+                traffic="unknown",
+                usage=dict(
+                    calls=0,
+                    measured=0,
+                    priced=0,
+                    input=0,
+                    cached=0,
+                    output=0,
+                    cost=0.0,
+                    models=set(),
+                ),
+            )
+            token = _task.set(task)
+            returned, value = False, None
             try:
                 value = fn(*args, **kwargs)
-                failed = False
-                decision = "completed"
-                if project == "ledgerguard" and isinstance(value, dict):
-                    skip = not value.get("processed")
-                    failed = bool(value.get("error"))
-                    outcome = value.get("outcome")
-                    if failed:
-                        decision = "processing_failed"
-                    elif outcome in (
-                        "approved",
-                        "ready_for_approval",
-                        "needs_review",
-                        "blocked",
-                        "exception_review",
-                        "duplicate_hold",
-                        "rejected",
-                    ):
-                        decision = outcome
+                returned = True
                 return value
             finally:
-                if not skip:
-                    try:
-                        duration = round((time.monotonic() - start) * 1000)
-                        event = dict(
-                            event_id=str(uuid.uuid4()),
-                            trace_id=uuid.uuid4().hex,
-                            operation=project + "." + task,
-                            occurred_at=datetime.now(timezone.utc).isoformat(),
-                            release="vps-1",
-                            execution="error" if failed else "ok",
-                            decision=decision,
-                            duration_ms=duration,
-                            attributes={"channel": "worker"},
-                        )
-                        with _guard:
-                            if not _thread or not _thread.is_alive():
-                                _thread = threading.Thread(target=_send, daemon=True)
-                                _thread.start()
-                        _pending.put_nowait(event)
-                    except Exception:
-                        pass
+                _task.reset(token)
+                try:
+                    duration = round((time.monotonic() - task["start"]) * 1000)
+                    summary = (summarize(value) if summarize and returned else None) or {}
+                    if not summary.get("skip"):
+                        if returned:
+                            decision = _label(
+                                summary.get("decision") or task["decision"] or "completed"
+                            )
+                        else:
+                            decision = "exception"
+                        failed = not returned or bool(summary.get("failed"))
+                        _enqueue(_event(project, name, task, duration, failed, decision))
+                except Exception:
+                    _log.warning("AgentOps could not record a task")
 
         return wrapped
 
     return decorate
+
+
+def flush(timeout=10):
+    """Wait for queued events. For scripts and tests, not for request handlers."""
+    limit = time.monotonic() + timeout
+    while _pending.unfinished_tasks and time.monotonic() < limit:
+        time.sleep(0.02)
+    return not _pending.unfinished_tasks
