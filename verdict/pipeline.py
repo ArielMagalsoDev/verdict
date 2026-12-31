@@ -67,6 +67,9 @@ def _clear_partial_state(db: Session, lead_id) -> None:
     db.commit()
 
 
+from .agentops_runtime import observe
+
+@observe("verdict", "lead")
 def process_lead(db: Session, lead: Lead) -> None:
     lead_id = lead.id
     lead_dict = lead_to_dict(lead)
