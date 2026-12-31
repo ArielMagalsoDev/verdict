@@ -32,6 +32,21 @@ SWEEP_SECONDS = 60
 PRICE_VERSION = "openai-2026-12"
 PRICES = {"gpt-4.1-mini": (0.40, 0.10, 1.60)}
 
+# What went wrong, as one label. AgentOps explains each of these to the owner.
+CAUSES = (
+    "provider_timeout",
+    "provider_error",
+    "rate_limited",
+    "auth_failed",
+    "credit_exhausted",
+    "spend_cap",
+    "database_unavailable",
+    "bad_request",
+    "bad_output",
+    "code_error",
+    "unknown",
+)
+
 _log = logging.getLogger("agentops")
 _pending = queue.Queue(maxsize=128)
 _guard = threading.Lock()
@@ -45,6 +60,54 @@ stats = {"queued": 0, "delivered": 0, "dropped": 0, "failed": 0, "rejected": 0}
 def _count(name):
     with _guard:
         stats[name] += 1
+
+
+def cause(error):
+    """Reduce an exception to one label. Its text is inspected here and never exported."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        found = _cause(error)
+        if found != "unknown":
+            return found
+        error = error.__cause__ or error.__context__
+    return "unknown"
+
+
+def _cause(error):
+    kind = type(error).__name__
+    module = type(error).__module__ or ""
+    text = str(error)[:2000].lower()
+    response = getattr(error, "response", None) if "httpx" in module else None
+    status = getattr(response, "status_code", None) or getattr(error, "status_code", None)
+    if status in (401, 403):
+        return "auth_failed"
+    if status == 429:
+        try:
+            body = response.text[:2000].lower()
+        except Exception:
+            body = ""
+        return "credit_exhausted" if "insufficient_quota" in body + text else "rate_limited"
+    if isinstance(status, int) and status >= 500:
+        return "provider_error"
+    if isinstance(status, int) and status >= 400:
+        return "bad_request"
+    if module.startswith(("psycopg", "sqlalchemy", "sqlite3")):
+        return "database_unavailable" if "OperationalError" in kind else "code_error"
+    if "Timeout" in kind:
+        return "provider_timeout"
+    if "httpx" in module or isinstance(error, ConnectionError):
+        return "provider_error"
+    if "spend cap" in text:
+        return "spend_cap"
+    if kind in ("ValidationError", "JSONDecodeError"):
+        return "bad_output"
+    if isinstance(
+        error,
+        (TypeError, AttributeError, LookupError, NameError, ArithmeticError, ImportError),
+    ):
+        return "code_error"
+    return "unknown"
 
 
 def _label(value):
@@ -236,8 +299,8 @@ def record_usage(model, usage):
         pass
 
 
-def annotate(decision=None, traffic=None):
-    """Set the business decision or traffic type of the current task."""
+def annotate(decision=None, traffic=None, error=None):
+    """Set the business decision, traffic type or caught error of the current task."""
     task = _task.get()
     if task is None:
         return
@@ -245,6 +308,8 @@ def annotate(decision=None, traffic=None):
         task["decision"] = _label(decision)
     if traffic in TRAFFIC:
         task["traffic"] = traffic
+    if error is not None:
+        task["cause"] = cause(error)
 
 
 def _usage(total):
@@ -268,6 +333,7 @@ def _usage(total):
 
 
 def _event(project, name, task, duration, failed, decision):
+    reason = {"reason": task["cause"] or "unknown"} if failed else {}
     attributes = {"channel": "worker"}
     models = task["usage"]["models"]
     if models:
@@ -282,6 +348,7 @@ def _event(project, name, task, duration, failed, decision):
         release=_label(os.getenv("AGENTOPS_RELEASE")),
         execution="error" if failed else "ok",
         decision=decision,
+        **reason,
         traffic=forced if forced in TRAFFIC else task["traffic"],
         duration_ms=duration,
         attributes=attributes,
@@ -304,6 +371,7 @@ def observe(project, name, summarize=None):
                 spans=[],
                 parent=None,
                 decision=None,
+                cause=None,
                 traffic="unknown",
                 usage=dict(
                     calls=0,
@@ -322,6 +390,12 @@ def observe(project, name, summarize=None):
                 value = fn(*args, **kwargs)
                 returned = True
                 return value
+            except Exception as error:
+                try:
+                    task["cause"] = cause(error)
+                except Exception:
+                    pass
+                raise
             finally:
                 _task.reset(token)
                 try:
